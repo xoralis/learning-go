@@ -1,0 +1,41 @@
+version: "3.8"
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.15
+    container_name: etcd
+    ports:
+      - "2379:2379"
+      - "2380:2380"
+    volumes:
+      - etcd-data:/etcd-data
+    command:
+      - /usr/local/bin/etcd
+      - --name=s1
+      - --data-dir=/etcd-data
+
+      # 监听地址，保持 0.0.0.0，表示容器内监听所有网卡
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+
+      # 对外声明的访问地址
+      # 外部客户端
+      - --advertise-client-urls=http://etcd:2379,http://127.0.0.1:2379
+      # 内部集群
+      - --initial-advertise-peer-urls=http://etcd:2380
+
+      # 集群初始化地址
+      - --initial-cluster=s1=http://etcd:2380
+      - --initial-cluster-token=tkn
+      - --initial-cluster-state=new
+
+  etcdkeeper:
+    image: evildecay/etcdkeeper
+    container_name: etcdkeeper
+    ports:
+      - "8080:8080"
+    depends_on:
+      - etcd
+
+volumes:
+  etcd-data:
