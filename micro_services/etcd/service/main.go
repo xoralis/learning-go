@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,11 +14,15 @@ import (
 const (
 	etcdEndpoint = "127.0.0.1:2379"
 	serviceName  = "user-service"
-	serviceAddr  = "127.0.0.1:8001"
 	ttl          = 5
 )
 
+var serviceAddr string
+
 func main() {
+	flag.StringVar(&serviceAddr, "addr", "127.0.0.1:8001", "service address")
+	flag.Parse()
+
 	// 1. 启动http服务
 	go startHTTPService()
 	// 2. 注册服务到etcd
@@ -30,7 +35,8 @@ func main() {
 
 func startHTTPService() {
 	http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("hello from user-service..."))
+		msg := fmt.Sprintf("hello from user-service, addr= %s", serviceAddr)
+		w.Write([]byte(msg))
 	})
 	log.Println("HTTP service listening on", serviceAddr)
 
