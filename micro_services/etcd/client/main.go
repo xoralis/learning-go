@@ -90,30 +90,34 @@ func NewResolver(endpoints []string, serviceName string) (*Resolver, error) {
 		cancel:      cancel,
 	}
 
-	// 1. 初始化获取已有服务实例
+	// 1. 初始化获取已有服务实例，并拿到当前版本 Revision
 	//
 	// 因为在这个客户端之前的已经注册的实例 watch 监听时获取不到，
 	// 所以需要提前将已注册的服务 Get 到本客户端的 addrs 里面
-	err = r.loadInitial()
+	//
+	// 由于 Get 和 Watch 之间并发原子性的，所以存在 Get 和 Watch 的间隔注册/注销了新的服务，
+	// 这个间隔中的服务变更不会被 Watch
+	// 因此 需要从 revision + 1 开始 Watch，就可以避免泄露事件
+	revision, err := r.loadInitial()
 	if err != nil {
 		cli.Close()
 		cancel()
 		return nil, err
 	}
 	// 2. 后台 Watch 服务变化
-	go r.watch()
+	go r.watch(revision + 1)
 	return r, nil
 
 }
 
-func (r *Resolver) loadInitial() error {
+func (r *Resolver) loadInitial() (int64, error) {
 	resp, err := r.cli.Get(
 		r.ctx,
 		r.prefix,
 		clientv3.WithPrefix(),
 	)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var addrs []string
 	for _, kv := range resp.Kvs {
@@ -123,18 +127,22 @@ func (r *Resolver) loadInitial() error {
 	r.addrs = addrs
 	r.index = 0
 	r.mu.Unlock()
+	revision := resp.Header.Revision
 	log.Println("initial service list:", addrs)
-	return nil
+	log.Println("initial revision:", revision)
+	return revision, nil
 }
 
-func (r *Resolver) watch() {
+func (r *Resolver) watch(startRevision int64) {
+	log.Println("start watch prefix:", r.prefix)
+	log.Println("watch from revision:", startRevision)
 	// 向 etcd 服务端请求监听服务
 	watchChan := r.cli.Watch(
 		r.ctx,
 		r.prefix,
 		clientv3.WithPrefix(),
+		clientv3.WithRev(startRevision),
 	)
-	log.Println("start watch prefix:", r.prefix)
 	// watchChan 是一个 channel ，用于存储 etcd 对每一次监听的响应
 	for watchResp := range watchChan {
 		// 某一次监听出现错误，打印错误，继续获取下一次监听的响应
@@ -158,6 +166,7 @@ func (r *Resolver) watch() {
 			}
 		}
 	}
+	log.Println("watch channel closed")
 }
 
 func (r *Resolver) Next() (string, error) {
