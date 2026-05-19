@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -21,19 +22,46 @@ const (
 	ttl          = 5
 )
 
-var serviceAddr string
+type ServiceInfo struct {
+	Name     string `json:"name"`
+	Addr     string `json:"addr"`
+	Protocol string `json:"protocol"`
+	Version  string `json:"version"`
+	Weight   int    `json:"weight"`
+}
+
+var (
+	serviceAddr string
+	version     string
+	protocol    string
+	weight      int
+)
 
 func main() {
 	flag.StringVar(&serviceAddr, "addr", "127.0.0.1:8001", "service address")
+	flag.StringVar(&version, "version", "v1", "service version")
+	flag.StringVar(&protocol, "protocol", "http", "service protocol")
+	flag.IntVar(&weight, "weight", 1, "service weight")
 	flag.Parse()
+	if weight <= 0 {
+		weight = 1
+	}
+
+	// 服务配置信息
+	info := ServiceInfo{
+		Name:     serviceName,
+		Addr:     serviceAddr,
+		Protocol: protocol,
+		Version:  version,
+		Weight:   weight,
+	}
 
 	// 1. 启动http服务
-	httpServer := startHTTPService(serviceAddr)
+	httpServer := startHTTPService(info)
 	// 2. 创建服务注册器
 	registrar, err := NewRegistrar(
 		[]string{etcdEndpoint},
-		serviceName,
-		serviceAddr,
+		info,
 		ttl,
 	)
 	if err != nil {
@@ -63,10 +91,15 @@ func main() {
 
 }
 
-func startHTTPService(addr string) *http.Server {
+func startHTTPService(info ServiceInfo) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
-		msg := fmt.Sprintf("hello from user-service, addr= %s", addr)
+		msg := fmt.Sprintf("hello from %s, addr=%s, version=%s, weight=%d",
+			info.Name,
+			info.Addr,
+			info.Version,
+			info.Weight,
+		)
 		_, _ = w.Write([]byte(msg))
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -75,11 +108,11 @@ func startHTTPService(addr string) *http.Server {
 	})
 
 	server := &http.Server{
-		Addr:    addr,
+		Addr:    info.Addr,
 		Handler: mux,
 	}
 	go func() {
-		log.Println("HTTP service listening on", addr)
+		log.Println("HTTP service listening on", info.Addr)
 		err := server.ListenAndServe()
 		if err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
@@ -101,8 +134,7 @@ type Registrar struct {
 	leaseID clientv3.LeaseID
 }
 
-func NewRegistrar(endpoints []string, serviceName string,
-	serviceAddr string, ttl int64) (*Registrar, error) {
+func NewRegistrar(endpoints []string, info ServiceInfo, ttl int64) (*Registrar, error) {
 	cli, err := clientv3.New(clientv3.Config{
 		Endpoints:   endpoints,
 		DialTimeout: 3 * time.Second,
@@ -110,12 +142,18 @@ func NewRegistrar(endpoints []string, serviceName string,
 	if err != nil {
 		return nil, err
 	}
+
+	b, err := json.Marshal(info)
+	if err != nil {
+		_ = cli.Close()
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	key := fmt.Sprintf("/services/%s/%s", serviceName, serviceAddr)
+	key := fmt.Sprintf("/services/%s/%s", info.Name, info.Addr)
 	r := &Registrar{
 		cli:    cli,
 		key:    key,
-		value:  serviceAddr,
+		value:  string(b),
 		ttl:    ttl,
 		ctx:    ctx,
 		cancel: cancel,
@@ -152,7 +190,7 @@ func (r *Registrar) registerLoop() {
 		// 阻塞在这里，由 r.keepAliveLoop 内部循环判断租约状态
 		ok := r.keepAliveLoop(keepAliveChan)
 		// ok == true 说明是主动关闭
-		if ok == true {
+		if ok {
 			return
 		}
 		// ok == false 说明 keepAlive 异常，需要重新注册

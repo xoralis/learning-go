@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -21,25 +23,45 @@ var httpClient = &http.Client{
 	Timeout: 2 * time.Second,
 }
 
+type ServiceInfo struct {
+	Name     string `json:"name"`
+	Addr     string `json:"addr"`
+	Protocol string `json:"protocol"`
+	Version  string `json:"version"`
+	Weight   int    `json:"weight"`
+}
+
+var (
+	wantVersion  string
+	wantProtocol string
+)
+
 func main() {
-	resolver, err := NewResolver([]string{etcdEndpoint}, serviceName)
+	flag.StringVar(&wantVersion, "version", "v1", "wanted service version, empty means all versions")
+	flag.StringVar(&wantProtocol, "protocol", "http", "wanted service protocol")
+	flag.Parse()
+	resolver, err := NewResolver([]string{etcdEndpoint},
+		serviceName,
+		wantVersion,
+		wantProtocol,
+	)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer resolver.Close()
 	// 每 2s 调用一次服务
 	for {
-		addr, err := resolver.Next()
+		info, err := resolver.Next()
 		if err != nil {
 			log.Println("get service addr failed:", err)
 			time.Sleep(2 * time.Second)
 			continue
 		}
-		err = callService(addr)
+		err = callService(info)
 		if err != nil {
-			log.Println("call", addr, "failed:", err)
+			log.Println("call", info.Addr, "failed:", err)
 			// 调用失败，将该实例临时标记为 unhealthy
-			resolver.MarkUnhealthy(addr, err)
+			resolver.MarkUnhealthy(info.Addr, err)
 
 		}
 		time.Sleep(2 * time.Second)
@@ -48,10 +70,13 @@ func main() {
 
 }
 
-func callService(addr string) error {
+func callService(info ServiceInfo) error {
+	if info.Protocol != "http" {
+		return fmt.Errorf("unsupported protocol: %s", info.Protocol)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	url := "http://" + addr + "/hello"
+	url := "http://" + info.Addr + "/hello"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -67,19 +92,26 @@ func callService(addr string) error {
 	if err != nil {
 		return err
 	}
-	log.Println("call:", addr, "response:", string(body))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("bad status: %d, body=%s", resp.StatusCode, string(body))
 	}
+	log.Printf("call add=%s version=%s weight=%d response=%s\n",
+		info.Addr,
+		info.Version,
+		info.Weight,
+		string(body),
+	)
 	return nil
 }
 
 // 服务状态实例
 type Instance struct {
-	Addr      string
+	Info      ServiceInfo
 	Healthy   bool
 	FailCount int
 	LastErr   string
+	// 加权轮询使用
+	CurrentWeight int
 }
 
 type Resolver struct {
@@ -87,7 +119,11 @@ type Resolver struct {
 	cli *clientv3.Client
 	// 服务名称
 	serviceName string
-	// key 前缀
+	// 服务版本
+	wantVersion string
+	// 服务通信协议
+	wantProtocol string
+	// 服务前缀
 	prefix string
 	// 锁
 	mu sync.RWMutex
@@ -96,13 +132,13 @@ type Resolver struct {
 	// 服务地址状态实例，用于判断服务是否可以正常访问
 	instance map[string]*Instance
 	// 获取地址的索引，用于获取order的一个服务地址进行返回给服务客户端使用
-	index int
+	// index int
 	// 控制 Resolver 的生命周期，比如 Resolver 关闭时通知 Watch 停止监听
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
-func NewResolver(endpoints []string, serviceName string) (*Resolver, error) {
+func NewResolver(endpoints []string, serviceName string, wantVersion string, wantProtocol string) (*Resolver, error) {
 	cli, err := clientv3.New(clientv3.Config{
 		Endpoints:   endpoints,
 		DialTimeout: 3 * time.Second,
@@ -112,12 +148,14 @@ func NewResolver(endpoints []string, serviceName string) (*Resolver, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
-		cli:         cli,
-		serviceName: serviceName,
-		prefix:      fmt.Sprintf("/services/%s/", serviceName),
-		instance:    make(map[string]*Instance),
-		ctx:         ctx,
-		cancel:      cancel,
+		cli:          cli,
+		serviceName:  serviceName,
+		wantVersion:  wantVersion,
+		wantProtocol: wantProtocol,
+		prefix:       fmt.Sprintf("/services/%s/", serviceName),
+		instance:     make(map[string]*Instance),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 
 	// 1. 初始化获取已有服务实例，并拿到当前版本 Revision
@@ -155,11 +193,21 @@ func (r *Resolver) loadInitial() (int64, error) {
 	r.addrs = nil
 	r.instance = make(map[string]*Instance)
 	for _, kv := range resp.Kvs {
-		r.addLocked(string(kv.Value), true)
+		info, err := r.parseServiceInfo(kv.Value, r.serviceName)
+		if err != nil {
+			log.Println("parse service info failed:", err)
+			continue
+		}
+		if !r.match(info) {
+			continue
+		}
+		r.addOrUpdateLocked(info, true)
 	}
 
 	revision := resp.Header.Revision
 	log.Println("initial revision:", revision)
+	log.Println("initial version:", r.wantVersion)
+	log.Println("initial protocol:", r.wantProtocol)
 	log.Println("initial healthy list:", r.healthyListLocked())
 	r.mu.Unlock()
 	return revision, nil
@@ -185,14 +233,22 @@ func (r *Resolver) watch(startRevision int64) {
 		// 监听没有出现错误，判断监听响应给出的变化的事件（put/delete）
 		for _, event := range watchResp.Events {
 			key := string(event.Kv.Key)
-			addr := string(event.Kv.Value)
 			switch event.Type {
 			case clientv3.EventTypePut:
-				if addr == "" {
-					addr = r.extractAddrFromKey(key)
+				info, err := r.parseServiceInfo(event.Kv.Value, r.serviceName)
+				if err != nil {
+					log.Println("parse service info failed:", err)
+					continue
 				}
-				log.Println("service online:", key, addr)
-				r.add(addr)
+				if r.match(info) {
+					log.Println("service online:", info)
+					r.add(info)
+				} else {
+					// 如果同一个 addr 的服务元数据变了，比如从 v1 变成 v2
+					// 当前客户端不再匹配， 就从本地缓存移除
+					log.Println("service not match, ingore:", info)
+					r.remove(info.Addr)
+				}
 			case clientv3.EventTypeDelete:
 				addr := r.extractAddrFromKey(key)
 				log.Println("service offine:", key)
@@ -204,47 +260,71 @@ func (r *Resolver) watch(startRevision int64) {
 	log.Println("watch channel closed")
 }
 
-func (r *Resolver) Next() (string, error) {
+// 加权轮询获得服务端请求地址
+func (r *Resolver) Next() (ServiceInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	total := len(r.addrs)
-	if total == 0 {
-		return "", fmt.Errorf("no available service instances")
+	if len(r.instance) == 0 {
+		return ServiceInfo{}, fmt.Errorf("no available service instances")
 	}
-
-	// 最多尝试 total 次，只选择健康实例
-	for i := 0; i < total; i++ {
-		if r.index >= total {
-			r.index = 0
-		}
-		addr := r.addrs[r.index]
-		r.index = (r.index + 1) % total
+	var best *Instance
+	totalWeight := 0
+	for _, addr := range r.addrs {
 		inst, ok := r.instance[addr]
 		if !ok {
 			continue
 		}
-		if inst.Healthy {
-			return addr, nil
+		if !inst.Healthy {
+			continue
+		}
+		weight := inst.Info.Weight
+		if weight <= 0 {
+			weight = 1
+		}
+		inst.CurrentWeight += weight
+		totalWeight += weight
+		if best == nil || inst.CurrentWeight > best.CurrentWeight {
+			best = inst
 		}
 	}
+	if best == nil {
+		return ServiceInfo{}, fmt.Errorf("no healthy service instances")
+	}
+	best.CurrentWeight -= totalWeight
+	return best.Info, nil
 
-	return "", fmt.Errorf("no healthy service instances, total registered=%d", total)
 }
 
-func (r *Resolver) add(addr string) {
+// 判断服务端配置元数据是否与当前客户端匹配
+func (r *Resolver) match(info ServiceInfo) bool {
+	if info.Name != r.serviceName {
+		return false
+	}
+	if r.wantVersion != "" && info.Version != r.wantVersion {
+		return false
+	}
+	if wantProtocol != "" && info.Protocol != r.wantProtocol {
+		return false
+	}
+	return true
+}
+
+func (r *Resolver) add(info ServiceInfo) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.addLocked(addr, true)
+	r.addOrUpdateLocked(info, true)
 	log.Println("current healthy service list:", r.healthyListLocked())
 	log.Println("current unhealthy service list:", r.unhealthyListLocked())
 }
 
 // 内部无锁操作
-func (r *Resolver) addLocked(addr string, healthy bool) {
-	if addr == "" {
+func (r *Resolver) addOrUpdateLocked(info ServiceInfo, healthy bool) {
+	r.setDefaultServiceInfo(&info, r.serviceName)
+	if info.Addr == "" {
 		return
 	}
-	if inst, ok := r.instance[addr]; ok {
+	if inst, ok := r.instance[info.Addr]; ok {
+		inst.Info = info
 		// 如果服务重复 put， 就认为重新上线， 恢复为 healthy 状态
 		inst.Healthy = healthy
 		if healthy {
@@ -254,11 +334,11 @@ func (r *Resolver) addLocked(addr string, healthy bool) {
 		return
 	}
 	// 新 put 的实例，加入到本地缓存
-	r.instance[addr] = &Instance{
-		Addr:    addr,
+	r.instance[info.Addr] = &Instance{
+		Info:    info,
 		Healthy: healthy,
 	}
-	r.addrs = append(r.addrs, addr)
+	r.addrs = append(r.addrs, info.Addr)
 
 }
 func (r *Resolver) remove(addr string) {
@@ -272,9 +352,9 @@ func (r *Resolver) remove(addr string) {
 		}
 	}
 	r.addrs = newAddrs
-	if r.index >= len(r.addrs) {
-		r.index = 0
-	}
+	// if r.index >= len(r.addrs) {
+	// 	r.index = 0
+	// }
 	log.Println("healthy list:", r.healthyListLocked())
 	log.Println("unhealthy list:", r.unhealthyListLocked())
 
@@ -288,17 +368,17 @@ func (r *Resolver) healthCheckLoop() {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
-			unhealthyAddrs := r.unhealthySnapshot()
-			if len(unhealthyAddrs) == 0 {
+			unhealthyInfos := r.unhealthySnapshot()
+			if len(unhealthyInfos) == 0 {
 				continue
 			}
-			log.Println("health check unhealthy instances:", unhealthyAddrs)
-			for _, addr := range unhealthyAddrs {
-				ok := r.checkHealth(addr)
+			log.Println("health check unhealthy instances:", unhealthyInfos)
+			for _, info := range unhealthyInfos {
+				ok := r.checkHealth(info)
 				if ok {
-					r.markHealthy(addr)
+					r.markHealthy(info.Addr)
 				} else {
-					log.Println("health check failed:", addr)
+					log.Println("health check failed:", info.Addr)
 				}
 
 			}
@@ -306,26 +386,29 @@ func (r *Resolver) healthCheckLoop() {
 	}
 }
 
-func (r *Resolver) unhealthySnapshot() []string {
+func (r *Resolver) unhealthySnapshot() []ServiceInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	unhealthyAddrs := make([]string, 0)
+	unhealthyInfos := make([]ServiceInfo, 0)
 	for _, addr := range r.addrs {
 		inst, ok := r.instance[addr]
 		if !ok {
 			continue
 		}
 		if !inst.Healthy {
-			unhealthyAddrs = append(unhealthyAddrs, addr)
+			unhealthyInfos = append(unhealthyInfos, inst.Info)
 		}
 	}
-	return unhealthyAddrs
+	return unhealthyInfos
 }
 
-func (r *Resolver) checkHealth(addr string) bool {
+func (r *Resolver) checkHealth(info ServiceInfo) bool {
+	if info.Protocol != "http" {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, 1*time.Second)
 	defer cancel()
-	url := "http://" + addr + "/health"
+	url := "http://" + info.Addr + "/health"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
@@ -414,6 +497,32 @@ func (r *Resolver) extractAddrFromKey(key string) string {
 
 	}
 	return key
+}
+
+func (r *Resolver) parseServiceInfo(value []byte, defaultName string) (ServiceInfo, error) {
+	var info ServiceInfo
+	err := json.Unmarshal(value, &info)
+	if err == nil && info.Addr != "" {
+		r.setDefaultServiceInfo(&info, defaultName)
+	}
+	return info, nil
+	//
+}
+
+// 缺失项设置为默认值
+func (r *Resolver) setDefaultServiceInfo(info *ServiceInfo, defaultName string) {
+	if info.Name == "" {
+		info.Name = defaultName
+	}
+	if info.Protocol == "" {
+		info.Protocol = "http"
+	}
+	if info.Version == "" {
+		info.Version = "v1"
+	}
+	if info.Weight <= 0 {
+		info.Weight = 1
+	}
 }
 
 func (r *Resolver) Close() {
