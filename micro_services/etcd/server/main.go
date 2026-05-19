@@ -69,6 +69,10 @@ func startHTTPService(addr string) *http.Server {
 		msg := fmt.Sprintf("hello from user-service, addr= %s", addr)
 		_, _ = w.Write([]byte(msg))
 	})
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
 
 	server := &http.Server{
 		Addr:    addr,
